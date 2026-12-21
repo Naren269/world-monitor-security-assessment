@@ -1,0 +1,71 @@
+name: Typecheck
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# See test.yml. Cancellation is pull_request-only so a main push keeps its
+# deploy-gate verdict (#8443).
+concurrency:
+  group: typecheck-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # One job. The classifier used to be its own job (typecheck-changes), which
+  # held a runner and a slot under the account's concurrent-job cap for a few
+  # seconds of `gh api`. It is now this job's first step, and every later step
+  # runs only when code changed. The job keeps the `typecheck` name: branch
+  # protection requires that check-run name. A docs-only PR still reports a
+  # passing `typecheck`, as a skipped job did before.
+  typecheck:
+    # No secrets needed — run for all PRs including forks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.number }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          FILES=$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER/files" \
+            --paginate --jq '.[].filename')
+          CODE=$(echo "$FILES" | grep -vcE '\.md$|^docs/|^src-tauri/|^CHANGELOG\.md$|^LICENSE$|\.github/workflows/(build-desktop|docker-publish)\.yml$' || echo 0)
+          echo "code=$( [ "$CODE" -gt 0 ] && echo true || echo false )" >> "$GITHUB_OUTPUT"
+      - if: steps.diff.outputs.code == 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - if: steps.diff.outputs.code == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
+        with:
+          node-version: '24'
+      - if: steps.diff.outputs.code == 'true'
+        uses: ./.github/actions/install-root-deps
+      - if: steps.diff.outputs.code == 'true'
+        uses: ./.github/actions/install-pro-deps
+      - name: Run typechecks
+        if: steps.diff.outputs.code == 'true'
+        # Run all six TypeScript projects in parallel with bounded concurrency
+        # (matching the 2 physical cores on ubuntu-latest, same pattern as
+        # lint-code.yml). Covers src/, api/server (+ Convex string-call &
+        # Sentry probe-filter drift checks), contract tests, e2e/, convex/
+        # (direct tsc, no npx startup cost), and pro-test/. All checks run to
+        # completion so one push reports every failure.
+        run: >-
+          node scripts/run-parallel-checks.mjs --concurrency=2
+          typecheck
+          typecheck:api
+          typecheck:contract-tests
+          typecheck:e2e
+          typecheck:convex
+          typecheck:pro
